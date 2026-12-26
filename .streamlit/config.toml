@@ -1,0 +1,10 @@
+[theme]
+base = "light"
+primaryColor = "#684596"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f5f3fa"
+textColor = "#28203e"
+
+[server]
+maxUploadSize = 10
+fileWatcherType = "auto"

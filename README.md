@@ -48,12 +48,16 @@
 
 ## 6. Demo
 
-交付证据:应用真实截图 [docs/app_ui_home.png](docs/app_ui_home.png)(Checkpoint 状态面板展开,5 个模型权重全部可用);本地运行:
+历史版本截图 [docs/app_ui_home.png](docs/app_ui_home.png)(Checkpoint 状态面板展开,5 个模型权重全部可用);本地运行:
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 streamlit run app.py   # 打开 http://localhost:8501,CPU 即可运行
 ```
+
+仅用于研究与教学，禁止用于诊断或治疗。请上传去标识化的单细胞静态 PNG/JPEG，最大 10 MB、1,600 万像素。上传后自动处理，权重缺失时只预览。模型分数未校准，热图仅显示同一图内的相对影响。
+
+默认组合需要 `mobilenet_best.pt` 和 `efficientnet_best.pt`。将可信的 state_dict 文件放入项目的 `model_checkpoints/`，或在启动前设置 `IMMUNE_CELL_CHECKPOINT_DIR`。按环境变量、Colab Drive、本地目录、项目根目录的顺序逐个查找。可展开 Checkpoint setup 核对文件名，补齐后点击 Refresh status。文件存在仅表示已找到，首次推理才校验内容。详见 [维护与验证记录](REVIEW.md)。
 
 ## 7. Limitations|PoC 定位与生产化差距
 

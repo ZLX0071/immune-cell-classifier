@@ -12,3 +12,6 @@ Thumbs.db
 # Notebook & tooling caches
 .ipynb_checkpoints/
 .quarto/
+
+.venv/
+__pycache__/

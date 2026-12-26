@@ -15,6 +15,9 @@ Colab setup:
 from __future__ import annotations
 
 import os
+from threading import RLock
+
+from image_input import MAX_MB, MAX_PIXELS, ImageInputError, decode_image
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -35,7 +38,7 @@ try:
     from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 
     GRADCAM_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError, RuntimeError):
     GRADCAM_AVAILABLE = False
 
 
@@ -230,16 +233,9 @@ def resolve_checkpoint_path(spec: ModelSpec) -> Path:
         APP_DIR / spec.checkpoint_name,
     ])
     for path in candidates:
-        if path.exists():
+        if path.is_file():
             return path
-    checked = "\n".join(f"- {path}" for path in candidates)
-    raise FileNotFoundError(
-        f"{spec.display_name} checkpoint was not found.\n\n"
-        f"Checked paths:\n{checked}\n\n"
-        "Fix: make sure Google Drive is mounted and the checkpoint file exists "
-        "at the Drive path above. If the file is there but still not found, "
-        "check that DRIVE_BASE matches your actual Drive folder name."
-    )
+    raise FileNotFoundError(spec.checkpoint_name)
 
 
 def extract_state_dict(checkpoint: object) -> dict[str, torch.Tensor]:
@@ -251,12 +247,18 @@ def extract_state_dict(checkpoint: object) -> dict[str, torch.Tensor]:
     return checkpoint
 
 
-@st.cache_resource(show_spinner=False)
 def load_model(model_key: str) -> nn.Module:
     spec = MODEL_SPECS[model_key]
     checkpoint_path = resolve_checkpoint_path(spec)
+    stat = checkpoint_path.stat()
+    return cached_model(model_key, checkpoint_path, stat.st_mtime_ns, stat.st_size)
+
+
+@st.cache_resource(show_spinner=False, max_entries=5)
+def cached_model(model_key: str, checkpoint_path: Path, modified: int, size: int) -> nn.Module:
+    spec = MODEL_SPECS[model_key]
     model = spec.builder()
-    checkpoint = torch.load(checkpoint_path, map_location=DEVICE)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     model.load_state_dict(extract_state_dict(checkpoint))
     model.to(DEVICE)
     model.eval()
@@ -276,6 +278,8 @@ def predict(selection: str, tensor: torch.Tensor) -> tuple[int, np.ndarray, dict
         for key in model_keys:
             model = load_model(key)
             probs = F.softmax(model(tensor), dim=1).squeeze(0).cpu().numpy()
+            if probs.shape != (len(CLASS_LABELS),) or not np.isfinite(probs).all():
+                raise ValueError("Invalid model probabilities")
             component_probs[key] = probs
     avg_probs = np.mean(np.stack(list(component_probs.values()), axis=0), axis=0)
     pred_class = int(avg_probs.argmax())
@@ -302,11 +306,11 @@ def make_gradcam_figure(
     model_name: str,
 ) -> "plt.Figure":
     overlay = show_cam_on_image(image_array, cam_map, use_rgb=True)
-    fig, axes = plt.subplots(1, 2, figsize=(8, 3.4))
+    fig, axes = plt.subplots(1, 2, figsize=(7, 3.4), layout="constrained")
     fig.suptitle(model_name, fontsize=12, fontweight="bold")
 
     axes[0].imshow(image_array)
-    axes[0].set_title("Original", fontsize=10)
+    axes[0].set_title("Model input", fontsize=10)
     axes[0].axis("off")
 
     axes[1].imshow(overlay)
@@ -323,7 +327,7 @@ def make_gradcam_figure(
     colorbar.set_ticks([0, 0.5, 1])
     colorbar.set_ticklabels(["Low", "Medium", "High"])
 
-    plt.tight_layout()
+
     return fig
 
 
@@ -341,242 +345,170 @@ def render_gradcam(
 
     st.subheader("Model explanation (Grad-CAM)")
 
-    # ── Explanation of what Grad-CAM shows ───────────────────────────────────
-    with st.expander("How to read these heatmaps", expanded=False):
+    st.write(f"Target class · **{CLASS_LABELS[pred_class]}**")
+    st.caption("Warm areas indicate stronger relative influence for this target. "
+               "Each map has its own scale. Colors do not represent probabilities.")
+    with st.expander("How to read these heatmaps"):
+        st.write("Compare the resized input with the overlay. Check for responses to "
+                 "background or staining artifacts. Maps cannot confirm cell identity. "
+                 "Both ensemble members explain the same target even if their top scores differ.")
+
+    image_array = np.asarray(TRANSFORM.transforms[0](pil_img), dtype=np.float32) / 255
+    keys = get_selected_model_keys(selection)
+    for column, key in zip(st.columns(len(keys)), keys):
+        with column, st.spinner(f"Generating {key} heatmap…"):
+            fig = model = activation = None
+            try:
+                model = load_model(key)
+                with build_gradcam(key, model) as cam:
+                    activation = cam(
+                        input_tensor=tensor, targets=[ClassifierOutputTarget(pred_class)]
+                    )[0]
+                if activation is None or not np.isfinite(activation).all() or np.ptp(activation) == 0:
+                    st.info(f"{key} produced no usable spatial contrast for this target.")
+                    continue
+                fig = make_gradcam_figure(image_array, activation, key)
+                st.pyplot(fig)
+            except Exception:
+                st.warning(f"{key} heatmap unavailable. Check Grad-CAM compatibility and memory.")
+            finally:
+                if model is not None:
+                    model.zero_grad(set_to_none=True)
+                if fig is not None:
+                    plt.close(fig)
+
+
+@st.cache_resource
+def inference_lock():
+    # Cached models share Grad-CAM hooks across Streamlit sessions.
+    return RLock()
+
+
+def checkpoint_panel(selection, status_slot):
+    missing = []
+    rows = []
+    for key, spec in MODEL_SPECS.items():
+        try:
+            resolve_checkpoint_path(spec)
+            status = "Found"
+        except OSError:
+            status = "Missing or inaccessible"
+            if key in get_selected_model_keys(selection):
+                missing.append(spec.checkpoint_name)
+        rows.append({"Model": key, "File": spec.checkpoint_name, "Status": status})
+    if missing:
+        status_slot.warning("**Preview only** · Selected weights unavailable. See Checkpoint setup to enable predictions.")
+    else:
+        status_slot.empty()
+        st.caption("Weights found · Validated on upload")
+    with st.expander("Checkpoint setup"):
+        st.write("Place trusted weights in `model_checkpoints/` or set "
+                 "`IMMUNE_CELL_CHECKPOINT_DIR`. In Colab, mount Google Drive. "
+                 "Refresh after adding files or select a model with available weights.")
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
+        st.button("Refresh status")
+    return not missing
+
+
+def show_prediction(selection, image):
+    try:
+        with st.spinner("Running inference…"):
+            tensor = TRANSFORM(image).unsqueeze(0).to(DEVICE)
+            index, scores, components = predict(selection, tensor)
+    except FileNotFoundError:
+        st.error("Checkpoint missing. Refresh status and check the selected model files.")
+        return
+    except Exception:
+        st.error("Prediction unavailable. Check that the weights match the selected "
+                 "architecture and that the device has enough memory. No result was produced.")
+        return
+
+    st.subheader(f"{CLASS_LABELS[index]} · {scores[index]:.1%}")
+    if scores[index] < LOW_CONFIDENCE_THRESHOLD:
+        st.warning("**Low confidence** · Top score below 50%. Request manual review by a pathologist.")
+    st.caption("Uncalibrated model probabilities. Even a high score requires independent review.")
+    for label, score in zip(CLASS_LABELS, scores):
+        st.progress(float(score), text=f"{label} · {score:.1%}")
+    with st.expander("Probability values and model comparison"):
+        table = {"Combined": scores, **components} if len(components) > 1 else components
+        st.dataframe(pd.DataFrame(table, index=CLASS_LABELS).round(4))
+    return tensor, index
+
+
+def main():
+    st.set_page_config(page_title="Immune Cell Classifier", page_icon="🔬", layout="wide")
+    st.markdown((APP_DIR / "header.html").read_text(), unsafe_allow_html=True)
+    status_slot = st.empty()
+    upload, settings = st.columns([1.15, 1], gap="large")
+    with upload:
+        st.subheader("Cell image")
+        st.caption(f"One de-identified PNG or JPEG · Up to {MAX_MB} MB and {MAX_PIXELS:,} pixels")
+        file = st.file_uploader("Upload a cell image", type=["png", "jpg", "jpeg"],
+                                label_visibility="collapsed")
+        image = None
+        if file is not None:
+            try:
+                if file.size > MAX_MB * 1024**2:
+                    raise ImageInputError(f"Choose a file no larger than {MAX_MB} MB.")
+                image = decode_image(file.getvalue())
+            except ImageInputError as error:
+                st.error(str(error))
+            else:
+                preview = image.copy()
+                preview.thumbnail((380, 380))
+                st.image(preview, caption=f"{image.width} × {image.height} px · RGB")
+    with settings:
+        st.subheader("Model")
+        selection = st.selectbox(
+            "Model", MODEL_OPTIONS, index=MODEL_OPTIONS.index(SUGGESTED_ENSEMBLE_OPTION),
+            format_func=lambda option: " + ".join(get_selected_model_keys(option)),
+            label_visibility="collapsed",
+        )
+        if selection == SUGGESTED_ENSEMBLE_OPTION:
+            st.caption("Default ensemble · Equal weight for both models")
+        explain = st.checkbox("Show Grad-CAM heatmaps", value=True)
+        ready = checkpoint_panel(selection, status_slot)
+    if image is not None and ready:
+        with inference_lock():
+            with settings:
+                result = show_prediction(selection, image)
+            if result and explain:
+                st.divider()
+                render_gradcam(selection, result[0], image, result[1])
+
+    st.divider()
+    with st.expander("Model performance and study context"):
         st.markdown(
             """
-            **What is Grad-CAM?**
-            Grad-CAM (Gradient-weighted Class Activation Mapping) highlights the
-            regions of the image that most strongly influenced the model's prediction.
-
-            **How to interpret the colours:**
-            - **Red / warm** regions had the highest influence on the predicted class.
-            - **Blue / cool** regions contributed little or nothing to the prediction.
-            - The colour scale is relative within each image; it is not a probability.
-
-            **What to look for:**
-            In a well-behaved model, the highlighted regions should correspond to
-            biologically meaningful structures — such as the cell nucleus, cytoplasm
-            boundary, or characteristic staining patterns — rather than background
-            tissue or slide artefacts.
-
-            **Ensemble note:**
-            When using the ensemble, two heatmaps are shown — one per component model.
-            Comparing them reveals whether EfficientNet and MobileNet attend to the
-            same or different cell features, which helps explain why combining them
-            can improve robustness.
+            | Model | Accuracy | Macro F1 | ROC-AUC |
+            |---|---|---|---|
+            | ResNet50 | 0.604 | 0.451 | 0.657 |
+            | DenseNet121 | 0.545 | 0.448 | 0.689 |
+            | EfficientNet-B0 | 0.606 | 0.453 | 0.707 |
+            | ViT-B/16 | 0.574 | 0.449 | 0.690 |
+            | MobileNetV3 | 0.621 | 0.455 | 0.644 |
+            | **MobileNetV3 + EfficientNet-B0 (default ensemble)** | **0.612** | **0.488** | — |
             """
         )
 
-    st.caption("Warmer regions show image areas that most influenced the prediction.")
+        st.divider()
+        st.header("Project context")
+        st.markdown(
+            """
+            **Task:** 3-class H&E immune-cell classification
 
-    image_array = np.asarray(pil_img.resize((224, 224))).astype(np.float32) / 255.0
-    model_keys = get_selected_model_keys(selection)
-    columns = st.columns(len(model_keys))
+            **Classes:** B Cell, Macrophage, T Cell
 
-    for column, model_key in zip(columns, model_keys):
-        with column:
-            with st.spinner(f"Generating {model_key} heatmap..."):
-                model = load_model(model_key)
-                cam = build_gradcam(model_key, model)
-                cam_map = cam(
-                    input_tensor=tensor,
-                    targets=[ClassifierOutputTarget(pred_class)],
-                )[0]
-                fig = make_gradcam_figure(image_array, cam_map, model_key)
-                st.pyplot(fig, use_container_width=True)
-                plt.close(fig)
+            **Training:** pretrained CNN/transformer backbones, two-phase
+            fine-tuning, weighted sampling for class imbalance.
 
-
-# ---------------------------------------------------------------------------
-# Streamlit UI
-# ---------------------------------------------------------------------------
-st.set_page_config(
-    page_title="Immune Cell Classifier",
-    page_icon="🔬",
-    layout="wide",
-)
-
-# ── Guard: Google Drive must be mounted in Colab ──────────────────────────────
-_in_colab = os.path.exists("/content")
-if _in_colab and not os.path.exists("/content/drive/My Drive"):
-    st.error(
-        "**Google Drive is not mounted.**  \n"
-        "Run the following in a Colab cell, then reload this page:  \n"
-        "```python\n"
-        "from google.colab import drive\n"
-        "drive.mount('/content/drive')\n"
-        "```"
-    )
-    st.stop()
-
-st.title("🔬 Immune Cell Classifier")
-st.caption(
-    "Upload an H&E-stained immune-cell image and classify it as "
-    "**B Cell**, **Macrophage**, or **T Cell** using one of the trained models from this project."
-)
-
-# ── Sidebar ───────────────────────────────────────────────────────────────────
-with st.sidebar:
-    st.markdown(
-        """
-        <style>
-        section[data-testid="stSidebar"] div[data-baseweb="select"] {
-            font-size: 0.9rem;
-        }
-        section[data-testid="stSidebar"] .stSelectbox {
-            margin-bottom: 0.35rem;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown("**Model**")
-    selected_model = st.selectbox(
-        "Model",
-        MODEL_OPTIONS,
-        index=MODEL_OPTIONS.index(SUGGESTED_ENSEMBLE_OPTION),
-        label_visibility="collapsed",
-    )
-    if selected_model == SUGGESTED_ENSEMBLE_OPTION:
-        st.caption("Suggested final model from the ensemble comparison.")
-
-    show_gradcam = st.checkbox("Show Grad-CAM heatmap(s)", value=True)
-
-    st.divider()
-    st.header("Model performance")
-    st.markdown(
-        """
-        | Model | Accuracy | F1 | ROC-AUC |
-        |---|---|---|---|
-        | ResNet50 | 0.604 | 0.451 | 0.657 |
-        | DenseNet121 | 0.545 | 0.448 | 0.689 |
-        | EfficientNet-B0 | 0.606 | 0.453 | 0.707 |
-        | ViT-B/16 | 0.574 | 0.449 | 0.690 |
-        | MobileNetV3 | 0.621 | 0.455 | 0.644 |
-        | **MobileNetV3 + EfficientNet-B0 (default ensemble)** | **0.612** | **0.488** | — |
-        """
-    )
-
-    st.divider()
-    st.header("Project context")
-    st.markdown(
-        """
-        **Task:** 3-class H&E immune-cell classification
-
-        **Classes:** B Cell, Macrophage, T Cell
-
-        **Training:** pretrained CNN/transformer backbones, two-phase
-        fine-tuning, weighted sampling for class imbalance.
-
-        **Final ensemble:** MobileNetV3-Large + EfficientNet-B0 soft voting,
-        chosen for strong validation performance and complementary errors
-        (error correlation 0.388).
-        """
-    )
-    st.caption(f"Running on: {DEVICE}")
-
-
-# ── Checkpoint status panel ───────────────────────────────────────────────────
-available_rows = []
-for key, spec in MODEL_SPECS.items():
-    try:
-        checkpoint_path = resolve_checkpoint_path(spec)
-        status = "✅ available"
-    except FileNotFoundError:
-        checkpoint_path = Path(spec.drive_checkpoint)
-        status = "❌ missing"
-    available_rows.append({
-        "Model": key,
-        "Checkpoint": spec.checkpoint_name,
-        "Status": status,
-    })
-
-with st.expander("Checkpoint status"):
-    st.dataframe(pd.DataFrame(available_rows), use_container_width=True, hide_index=True)
-
-
-# ── File uploader ─────────────────────────────────────────────────────────────
-uploaded_file = st.file_uploader(
-    "Upload a cell image",
-    type=["png", "jpg", "jpeg"],
-)
-
-if uploaded_file is None:
-    st.info("Upload a PNG or JPG image to run classification.")
-    st.markdown(
-        """
-        The app expects a single cropped H&E-stained immune-cell image. It returns
-        the predicted cell type, confidence, class probabilities, and optional
-        Grad-CAM heatmaps for interpretable model output.
-        """
-    )
-    st.stop()
-
-pil_img = Image.open(uploaded_file).convert("RGB")
-tensor = TRANSFORM(pil_img).unsqueeze(0).to(DEVICE)
-
-left, right = st.columns([1, 1.4])
-
-with left:
-    st.subheader("Uploaded image")
-    st.image(pil_img, use_container_width=True)
-
-with right:
-    st.subheader("Prediction")
-    with st.spinner("Loading checkpoint and running inference..."):
-        try:
-            pred_class, avg_probs, component_probs = predict(selected_model, tensor)
-        except FileNotFoundError as exc:
-            st.error(str(exc))
-            st.stop()
-        except RuntimeError as exc:
-            st.error(
-                "**Checkpoint architecture mismatch.**  \n"
-                "The `.pt` file could not be loaded into the model definition in this app.  \n"
-                "This usually means the classifier head in `app.py` does not match what was "
-                "saved during training. Check the model definition in the project notebook "
-                "and make sure `build_<model>()` in this file uses the same layer structure."
-            )
-            st.exception(exc)
-            st.stop()
-
-    predicted_label = CLASS_LABELS[pred_class]
-    confidence = float(avg_probs[pred_class]) * 100
-
-    st.success(f"Predicted cell type: **{predicted_label}**")
-    st.metric("Confidence", f"{confidence:.1f}%")
-
-    # ── Low confidence warning ────────────────────────────────────────────────
-    if float(avg_probs[pred_class]) < LOW_CONFIDENCE_THRESHOLD:
-        st.warning(
-            f"**Low confidence ({confidence:.1f}%)** — the model is uncertain about this image.  \n"
-            "This may occur with ambiguous cell morphology, unusual staining, or image artefacts.  \n"
-            "**Recommend manual review by a pathologist.**"
+            **Final ensemble:** MobileNetV3-Large + EfficientNet-B0 soft voting,
+            chosen for strong validation performance and complementary errors
+            (error correlation 0.388).
+            """
         )
+        st.caption(f"Running on: {DEVICE}")
 
-    probability_df = pd.DataFrame({
-        "Cell type": CLASS_LABELS,
-        "Probability": avg_probs,
-    }).set_index("Cell type")
-    st.bar_chart(probability_df, use_container_width=True)
 
-    with st.expander("Probability values"):
-        st.dataframe(
-            probability_df.assign(
-                Probability=lambda df: df["Probability"].map("{:.4f}".format)
-            ),
-            use_container_width=True,
-        )
-
-    if len(component_probs) > 1:
-        with st.expander("Ensemble component probabilities"):
-            component_df = pd.DataFrame(
-                {key: probs for key, probs in component_probs.items()},
-                index=CLASS_LABELS,
-            )
-            st.dataframe(component_df.style.format("{:.4f}"), use_container_width=True)
-
-if show_gradcam:
-    st.divider()
-    render_gradcam(selected_model, tensor, pil_img, pred_class)
+if __name__ == "__main__":
+    main()

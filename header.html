@@ -1,0 +1,44 @@
+<style>
+[data-testid="stMainBlockContainer"], .block-container {
+  max-width: 1100px; padding-top: 4.6rem; padding-bottom: 3rem;
+}
+.cell-header {
+  position: relative; overflow: hidden; padding: 32px 36px;
+  background: #f5f3fa; border-radius: 16px; margin-bottom: 12px;
+}
+.cell-header h1 {
+  font: 500 clamp(32px,4vw,48px)/1.08 Georgia,serif;
+  color: #28203e; letter-spacing: -.035em; padding: 0 0 12px;
+}
+.cell-header p {margin: 0; color: #504861; max-width: 56ch}
+.cell-header strong {display:block; color:#953858; margin-top:14px; font-size:14px}
+.cell-header svg {position:absolute;right:0;top:0;height:100%;width:34%}
+[data-testid="stFileUploaderDropzone"] {border: 1px dashed #9580b4; padding: 22px 16px}
+@media(max-width:950px){
+ .cell-header svg {display:none}
+ .cell-header {padding:22px}
+}
+@media(max-width:600px){
+ .block-container {padding-inline: 18px}
+ [data-testid="stFileUploaderDropzone"] {padding:12px;flex-wrap:wrap}
+}
+</style>
+<div class="cell-header">
+<h1>Immune Cell Classifier</h1>
+<p>Compare B cell, macrophage and T cell scores for a single H&amp;E-stained cell crop.</p>
+<strong>Research only · Not for diagnosis or treatment</strong>
+<svg viewBox="0 0 320 210" aria-hidden="true" preserveAspectRatio="xMidYMid slice">
+<defs>
+<radialGradient id="stain"><stop stop-color="#fff5f9"/><stop offset=".85" stop-color="#efbace"/><stop offset="1" stop-color="#df92ac"/></radialGradient>
+<pattern id="grain" width="13" height="15" patternUnits="userSpaceOnUse"><circle cx="3" cy="4" r="2" fill="#422364" opacity=".4"/><circle cx="9" cy="12" r="1.5" fill="#ffdeed" opacity=".35"/></pattern>
+<g id="lymph"><circle r="47" fill="url(#stain)"/><circle cx="-4" cy="3" r="34" fill="#805695"/><circle cx="-4" cy="3" r="34" fill="url(#grain)"/></g>
+</defs>
+<g stroke="#d4c8e6" fill="none"><circle cx="178" cy="108" r="101"/><circle cx="178" cy="108" r="116"/></g>
+<use href="#lymph" transform="translate(61 42) rotate(28) scale(.76)"/>
+<use href="#lymph" transform="translate(276 184) rotate(-35)"/>
+<g transform="translate(167 103) rotate(-24)">
+<path fill="url(#stain)" d="M-71 3Q-83-50-28-71T61-46Q98 8 55 56T-35 65Q-77 48-71 3"/>
+<path id="nucleus" fill="#70478b" d="M-47-8C-45-62 48-63 43-14S7-15-5 19S-53 36-47-8"/>
+<use href="#nucleus" fill="url(#grain)" style="mix-blend-mode:screen;opacity:.4"/>
+<g fill="#bf658b"><circle cx="38" cy="31" r="6"/><circle cx="21" cy="43" r="3"/><circle cx="53" cy="12" r="4"/><circle cx="-7" cy="54" r="4"/></g>
+</g></svg></div>
