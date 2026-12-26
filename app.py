@@ -17,7 +17,6 @@ from __future__ import annotations
 import os
 from threading import RLock
 
-from image_input import MAX_MB, MAX_PIXELS, ImageInputError, decode_image
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -30,6 +29,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from torchvision import models, transforms
+
+from image_input import MAX_MB, MAX_PIXELS, ImageInputError, decode_image
 
 try:
     import matplotlib.pyplot as plt
@@ -66,8 +67,9 @@ CLASS_LABELS = ["B Cell", "Macrophage", "T Cell"]
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+INPUT_SIDE = 224
 TRANSFORM = transforms.Compose([
-    transforms.Resize((224, 224)),
+    transforms.Resize((INPUT_SIDE, INPUT_SIDE)),
     transforms.ToTensor(),
     transforms.Normalize(
         mean=[0.485, 0.456, 0.406],
@@ -394,13 +396,16 @@ def checkpoint_panel(selection, status_slot):
         except OSError:
             status = "Missing or inaccessible"
             if key in get_selected_model_keys(selection):
-                missing.append(spec.checkpoint_name)
+                missing.append(key)
         rows.append({"Model": key, "File": spec.checkpoint_name, "Status": status})
     if missing:
-        status_slot.warning("**Preview only** · Selected weights unavailable. See Checkpoint setup to enable predictions.")
+        status_slot.warning(
+            f"**Preview only** · Weights unavailable for {' and '.join(missing)}. "
+            "See Checkpoint setup for file names."
+        )
     else:
         status_slot.empty()
-        st.caption("Weights found · Validated on upload")
+        st.caption("Selected files found · Contents checked during inference")
     with st.expander("Checkpoint setup"):
         st.write("Place trusted weights in `model_checkpoints/` or set "
                  "`IMMUNE_CELL_CHECKPOINT_DIR`. In Colab, mount Google Drive. "
@@ -435,6 +440,41 @@ def show_prediction(selection, image):
     return tensor, index
 
 
+def clear_sample():
+    # Streamlit does not allow assigning a file uploader value via session_state.
+    st.session_state.upload_version += 1
+
+
+def render_sample(file):
+    st.button("Clear sample", on_click=clear_sample)
+    try:
+        if file.size > MAX_MB * 1024**2:
+            raise ImageInputError(f"Choose a file no larger than {MAX_MB} MB.")
+        image = decode_image(file.getvalue())
+    except ImageInputError as error:
+        st.error(str(error))
+        return None
+
+    feedback = st.empty()
+    preview = image.copy()
+    preview.thumbnail((380, 380))
+    st.image(preview, caption=f"{image.width} × {image.height} px · RGB")
+    if all(low == high for low, high in image.getextrema()):
+        feedback.warning(
+            "This image is a single solid color. Prediction skipped. "
+            "Check the crop and upload a different image."
+        )
+        return None
+
+    notes = [f"Model input · {INPUT_SIDE} × {INPUT_SIDE} px."]
+    if image.width != image.height:
+        notes.append("Resizing to a square changes proportions. Check the crop.")
+    if min(image.size) < INPUT_SIDE:
+        notes.append("Upscaling cannot recover missing detail.")
+    feedback.caption(" ".join(notes))
+    return image
+
+
 def main():
     st.set_page_config(page_title="Immune Cell Classifier", page_icon="🔬", layout="wide")
     st.markdown((APP_DIR / "header.html").read_text(), unsafe_allow_html=True)
@@ -443,20 +483,12 @@ def main():
     with upload:
         st.subheader("Cell image")
         st.caption(f"One de-identified PNG or JPEG · Up to {MAX_MB} MB and {MAX_PIXELS:,} pixels")
-        file = st.file_uploader("Upload a cell image", type=["png", "jpg", "jpeg"],
-                                label_visibility="collapsed")
-        image = None
-        if file is not None:
-            try:
-                if file.size > MAX_MB * 1024**2:
-                    raise ImageInputError(f"Choose a file no larger than {MAX_MB} MB.")
-                image = decode_image(file.getvalue())
-            except ImageInputError as error:
-                st.error(str(error))
-            else:
-                preview = image.copy()
-                preview.thumbnail((380, 380))
-                st.image(preview, caption=f"{image.width} × {image.height} px · RGB")
+        st.session_state.setdefault("upload_version", 0)
+        file = st.file_uploader(
+            "Upload a cell image", type=["png", "jpg", "jpeg"],
+            key=f"crop_{st.session_state.upload_version}", label_visibility="collapsed",
+        )
+        preview_slot = st.empty()
     with settings:
         st.subheader("Model")
         selection = st.selectbox(
@@ -468,13 +500,21 @@ def main():
             st.caption("Default ensemble · Equal weight for both models")
         explain = st.checkbox("Show Grad-CAM heatmaps", value=True)
         ready = checkpoint_panel(selection, status_slot)
-    if image is not None and ready:
-        with inference_lock():
-            with settings:
-                result = show_prediction(selection, image)
-            if result and explain:
-                st.divider()
-                render_gradcam(selection, result[0], image, result[1])
+        prediction_slot = st.empty()
+    explanation_slot = st.empty()
+
+    # Remove previous outputs before decoding the replacement or waiting on the model.
+    if file is not None:
+        with preview_slot.container():
+            image = render_sample(file)
+        if image is not None and ready:
+            with inference_lock():
+                with prediction_slot.container():
+                    result = show_prediction(selection, image)
+                if result and explain:
+                    with explanation_slot.container():
+                        st.divider()
+                        render_gradcam(selection, result[0], image, result[1])
 
     st.divider()
     with st.expander("Model performance and study context"):
